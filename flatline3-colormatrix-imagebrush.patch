@@ -1,0 +1,847 @@
+diff --git a/dlls/d2d1/brush.c b/dlls/d2d1/brush.c
+index 4ce344c..432a126 100644
+--- a/dlls/d2d1/brush.c
++++ b/dlls/d2d1/brush.c
+@@ -1219,6 +1219,8 @@ static ULONG STDMETHODCALLTYPE d2d_image_brush_Release(ID2D1ImageBrush *iface)
+     {
+         if (brush->u.image.image)
+             ID2D1Image_Release(brush->u.image.image);
++        if (brush->u.image.resolved)
++            ID2D1Bitmap_Release(brush->u.image.resolved);
+         d2d_brush_destroy(brush);
+     }
+ 
+@@ -1284,6 +1286,11 @@ static void STDMETHODCALLTYPE d2d_image_brush_SetImage(ID2D1ImageBrush *iface, I
+     if (brush->u.image.image)
+         ID2D1Image_Release(brush->u.image.image);
+     brush->u.image.image = image;
++    if (brush->u.image.resolved)
++    {
++        ID2D1Bitmap_Release(brush->u.image.resolved);
++        brush->u.image.resolved = NULL;
++    }
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_image_brush_SetExtendModeX(ID2D1ImageBrush *iface, D2D1_EXTEND_MODE mode)
+@@ -1531,8 +1538,13 @@ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_brush_cb *cb)
+             {
+                 if (FAILED(ID2D1Image_QueryInterface(brush->u.image.image, &IID_ID2D1Bitmap, (void **)&image_bitmap)))
+                 {
+-                    FIXME("Only image brushes with bitmaps are supported.\n");
+-                    return FALSE;
++                    if (!brush->u.image.resolved)
++                    {
++                        FIXME("Only image brushes with bitmaps are supported.\n");
++                        return FALSE;
++                    }
++                    image_bitmap = brush->u.image.resolved;
++                    ID2D1Bitmap_AddRef(image_bitmap);
+                 }
+ 
+                 bitmap = unsafe_impl_from_ID2D1Bitmap(image_bitmap);
+@@ -1659,8 +1671,13 @@ static void d2d_brush_bind_image(struct d2d_brush *brush, struct d2d_device_cont
+ 
+     if (FAILED(ID2D1Image_QueryInterface(brush->u.image.image, &IID_ID2D1Bitmap, (void **)&image_bitmap)))
+     {
+-        FIXME("Only image brushes with bitmaps are supported.\n");
+-        return;
++        if (!brush->u.image.resolved)
++        {
++            FIXME("Only image brushes with bitmaps are supported.\n");
++            return;
++        }
++        image_bitmap = brush->u.image.resolved;
++        ID2D1Bitmap_AddRef(image_bitmap);
+     }
+ 
+     bitmap = unsafe_impl_from_ID2D1Bitmap(image_bitmap);
+@@ -1671,6 +1688,33 @@ static void d2d_brush_bind_image(struct d2d_brush *brush, struct d2d_device_cont
+     ID2D1Bitmap_Release(image_bitmap);
+ }
+ 
++/* An image brush may be backed by an effect graph rather than a bitmap
++ * (Flatline 3 paints its knob rings and meters with a ColorMatrix output).
++ * Evaluate it to a bitmap once per draw, before the constant buffer is
++ * filled and the resources are bound; both read the cached result. */
++void d2d_brush_resolve_image(struct d2d_brush *brush, struct d2d_device_context *context)
++{
++    ID2D1Bitmap *bitmap;
++
++    if (!brush || brush->type != D2D_BRUSH_TYPE_IMAGE || !brush->u.image.image)
++        return;
++
++    if (SUCCEEDED(ID2D1Image_QueryInterface(brush->u.image.image, &IID_ID2D1Bitmap, (void **)&bitmap)))
++    {
++        ID2D1Bitmap_Release(bitmap);
++        return;
++    }
++
++    if (brush->u.image.resolved)
++    {
++        ID2D1Bitmap_Release(brush->u.image.resolved);
++        brush->u.image.resolved = NULL;
++    }
++
++    if (SUCCEEDED(d2d_device_context_image_to_bitmap(context, brush->u.image.image, &bitmap)))
++        brush->u.image.resolved = bitmap;
++}
++
+ void d2d_brush_bind_resources(struct d2d_brush *brush, struct d2d_device_context *context, unsigned int brush_idx)
+ {
+     switch (brush->type)
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 9c68eca..3839652 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -648,6 +648,8 @@ struct d2d_brush
+             D2D1_EXTEND_MODE extend_mode_y;
+             D2D1_INTERPOLATION_MODE interpolation_mode;
+             D2D1_RECT_F source_rect;
++            /* Bitmap the effect graph in "image" was last evaluated to. */
++            ID2D1Bitmap *resolved;
+         } image;
+     } u;
+ };
+@@ -669,6 +671,9 @@ HRESULT d2d_image_brush_create(ID2D1Factory *factory, ID2D1Image *image,
+ void d2d_brush_bind_resources(struct d2d_brush *brush, struct d2d_device_context *context,
+         unsigned int brush_idx);
+ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_brush_cb *cb);
++void d2d_brush_resolve_image(struct d2d_brush *brush, struct d2d_device_context *context);
++HRESULT d2d_device_context_image_to_bitmap(struct d2d_device_context *context, ID2D1Image *image,
++        ID2D1Bitmap **bitmap);
+ struct d2d_brush *unsafe_impl_from_ID2D1Brush(ID2D1Brush *iface);
+ 
+ struct d2d_stroke_style
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 2f190ed..c86daac 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -1318,6 +1318,8 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
+     new_cb.dst_offset_x = context->text_dst_offset_x;
+     new_cb.dst_scale_y = context->text_dst_scale_y;
+     new_cb.dst_offset_y = context->text_dst_offset_y;
++    d2d_brush_resolve_image(brush, context);
++    d2d_brush_resolve_image(opacity_brush, context);
+     if (!d2d_brush_fill_cb(brush, &new_cb.colour_brush))
+         WARN("Failed to initialize colour brush buffer.\n");
+     if (!d2d_brush_fill_cb(opacity_brush, &new_cb.opacity_brush))
+@@ -3246,6 +3248,7 @@ static void d2d_device_context_draw_bitmap(struct d2d_device_context *context, I
+         d2d_rect_intersect(&s, src_rect);
+     }
+ 
++
+     if (s.left == s.right || s.top == s.bottom)
+         return;
+ 
+@@ -7165,6 +7168,638 @@ static void d2d_device_context_draw_color_management(struct d2d_device_context *
+     ID2D1Image_Release(input);
+ }
+ 
++/* ColorMatrix and Opacity evaluated on the CPU, like ConvolveMatrix and
++ * GaussianBlur above. The input may itself be an effect, so chains such as
++ * Opacity(ColorMatrix(bitmap)) are resolved recursively. The result is always
++ * premultiplied BGRA, since a colour matrix can give colour to an A8 mask. */
++#define D2D_CPU_EFFECT_MAX_DEPTH 16
++
++static HRESULT d2d_cpu_effect_image_to_bitmap(struct d2d_device_context *context, ID2D1Image *image,
++        unsigned int depth, ID2D1Bitmap **out);
++
++static HRESULT d2d_cpu_effect_read_input(struct d2d_device_context *context, ID2D1Effect *effect,
++        UINT32 index, unsigned int depth, BYTE **pixels, D2D1_SIZE_U *size, float *dpi_x, float *dpi_y)
++{
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    ID3D11Texture2D *staging;
++    struct d2d_bitmap *impl;
++    ID2D1Image *input = NULL;
++    ID2D1Bitmap *bitmap;
++    unsigned int channels;
++    BOOL ignore_alpha;
++    BYTE *dst;
++    UINT32 x, y;
++    HRESULT hr;
++
++    ID2D1Effect_GetInput(effect, index, &input);
++    if (!input)
++        return E_INVALIDARG;
++    hr = d2d_cpu_effect_image_to_bitmap(context, input, depth + 1, &bitmap);
++    ID2D1Image_Release(input);
++    if (FAILED(hr))
++        return hr;
++
++    impl = unsafe_impl_from_ID2D1Bitmap(bitmap);
++    *size = impl->pixel_size;
++    *dpi_x = impl->dpi_x;
++    *dpi_y = impl->dpi_y;
++    ignore_alpha = impl->format.alphaMode == D2D1_ALPHA_MODE_IGNORE;
++
++    if (!size->width || !size->height || size->width > 16384 || size->height > 16384)
++    {
++        ID2D1Bitmap_Release(bitmap);
++        return E_INVALIDARG;
++    }
++    if (!(channels = d2d_effect_bitmap_channels(impl->format.format)))
++    {
++        FIXME("Unhandled effect input format %#x.\n", impl->format.format);
++        ID2D1Bitmap_Release(bitmap);
++        return E_NOTIMPL;
++    }
++    if (FAILED(hr = d2d_effect_readback_bitmap(context, impl, &staging, &mapped)))
++    {
++        ID2D1Bitmap_Release(bitmap);
++        return hr;
++    }
++    if (!(*pixels = malloc(size->width * size->height * 4)))
++    {
++        d2d_effect_unmap_bitmap(context, staging);
++        ID2D1Bitmap_Release(bitmap);
++        return E_OUTOFMEMORY;
++    }
++
++    dst = *pixels;
++    for (y = 0; y < size->height; ++y)
++    {
++        const BYTE *src = (const BYTE *)mapped.pData + y * mapped.RowPitch;
++
++        for (x = 0; x < size->width; ++x, dst += 4)
++        {
++            if (channels == 1)
++            {
++                dst[0] = dst[1] = dst[2] = 0;
++                dst[3] = src[x];
++            }
++            else if (impl->format.format == DXGI_FORMAT_R8G8B8A8_UNORM
++                    || impl->format.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
++            {
++                dst[0] = src[4 * x + 2];
++                dst[1] = src[4 * x + 1];
++                dst[2] = src[4 * x + 0];
++                dst[3] = ignore_alpha ? 255 : src[4 * x + 3];
++            }
++            else
++            {
++                memcpy(dst, src + 4 * x, 4);
++                if (ignore_alpha)
++                    dst[3] = 255;
++            }
++        }
++    }
++
++    d2d_effect_unmap_bitmap(context, staging);
++    ID2D1Bitmap_Release(bitmap);
++    return S_OK;
++}
++
++static void d2d_cpu_color_matrix(BYTE *pixels, size_t count, const D2D1_MATRIX_5X4_F *m,
++        D2D1_COLORMATRIX_ALPHA_MODE alpha_mode)
++{
++    BOOL premultiplied = alpha_mode != D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT;
++    float r, g, b, a, nr, ng, nb, na;
++    size_t i;
++
++    for (i = 0; i < count; ++i, pixels += 4)
++    {
++        b = pixels[0] / 255.0f;
++        g = pixels[1] / 255.0f;
++        r = pixels[2] / 255.0f;
++        a = pixels[3] / 255.0f;
++
++        if (premultiplied && a > 0.0f)
++        {
++            r /= a;
++            g /= a;
++            b /= a;
++        }
++
++        nr = r * m->_11 + g * m->_21 + b * m->_31 + a * m->_41 + m->_51;
++        ng = r * m->_12 + g * m->_22 + b * m->_32 + a * m->_42 + m->_52;
++        nb = r * m->_13 + g * m->_23 + b * m->_33 + a * m->_43 + m->_53;
++        na = r * m->_14 + g * m->_24 + b * m->_34 + a * m->_44 + m->_54;
++
++        na = na < 0.0f ? 0.0f : na > 1.0f ? 1.0f : na;
++        nr = nr < 0.0f ? 0.0f : nr > 1.0f ? 1.0f : nr;
++        ng = ng < 0.0f ? 0.0f : ng > 1.0f ? 1.0f : ng;
++        nb = nb < 0.0f ? 0.0f : nb > 1.0f ? 1.0f : nb;
++
++        if (premultiplied)
++        {
++            nr *= na;
++            ng *= na;
++            nb *= na;
++        }
++
++        pixels[0] = d2d_effect_clamp_byte(nb * 255.0f);
++        pixels[1] = d2d_effect_clamp_byte(ng * 255.0f);
++        pixels[2] = d2d_effect_clamp_byte(nr * 255.0f);
++        pixels[3] = d2d_effect_clamp_byte(na * 255.0f);
++    }
++}
++
++static float d2d_blend_lum(const float *c)
++{
++    return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2];
++}
++
++static void d2d_blend_clip_color(float *c)
++{
++    float l = d2d_blend_lum(c), n = min(c[0], min(c[1], c[2])), x = max(c[0], max(c[1], c[2]));
++    unsigned int i;
++
++    for (i = 0; i < 3; ++i)
++    {
++        if (n < 0.0f && l - n > 0.0f)
++            c[i] = l + (c[i] - l) * l / (l - n);
++        if (x > 1.0f && x - l > 0.0f)
++            c[i] = l + (c[i] - l) * (1.0f - l) / (x - l);
++    }
++}
++
++static void d2d_blend_set_lum(float *c, float l)
++{
++    float d = l - d2d_blend_lum(c);
++
++    c[0] += d;
++    c[1] += d;
++    c[2] += d;
++    d2d_blend_clip_color(c);
++}
++
++static float d2d_blend_sat(const float *c)
++{
++    return max(c[0], max(c[1], c[2])) - min(c[0], min(c[1], c[2]));
++}
++
++static void d2d_blend_set_sat(float *c, float s)
++{
++    unsigned int hi = 0, lo = 0, mid, i;
++
++    for (i = 1; i < 3; ++i)
++    {
++        if (c[i] > c[hi]) hi = i;
++        if (c[i] < c[lo]) lo = i;
++    }
++    if (hi == lo)
++    {
++        c[0] = c[1] = c[2] = 0.0f;
++        return;
++    }
++    mid = 3 - hi - lo;
++    c[mid] = (c[mid] - c[lo]) * s / (c[hi] - c[lo]);
++    c[hi] = s;
++    c[lo] = 0.0f;
++}
++
++static float d2d_blend_dodge(float b, float s)
++{
++    if (b <= 0.0f) return 0.0f;
++    if (s >= 1.0f) return 1.0f;
++    return min(1.0f, b / (1.0f - s));
++}
++
++static float d2d_blend_burn(float b, float s)
++{
++    if (b >= 1.0f) return 1.0f;
++    if (s <= 0.0f) return 0.0f;
++    return 1.0f - min(1.0f, (1.0f - b) / s);
++}
++
++static float d2d_blend_hard_light(float b, float s)
++{
++    if (s <= 0.5f) return b * 2.0f * s;
++    s = 2.0f * s - 1.0f;
++    return b + s - b * s;
++}
++
++static float d2d_blend_separable(D2D1_BLEND_MODE mode, float b, float s)
++{
++    float d;
++
++    switch (mode)
++    {
++        case D2D1_BLEND_MODE_MULTIPLY:     return b * s;
++        case D2D1_BLEND_MODE_SCREEN:       return b + s - b * s;
++        case D2D1_BLEND_MODE_DARKEN:       return min(b, s);
++        case D2D1_BLEND_MODE_LIGHTEN:      return max(b, s);
++        case D2D1_BLEND_MODE_COLOR_BURN:   return d2d_blend_burn(b, s);
++        case D2D1_BLEND_MODE_LINEAR_BURN:  return max(0.0f, b + s - 1.0f);
++        case D2D1_BLEND_MODE_COLOR_DODGE:  return d2d_blend_dodge(b, s);
++        case D2D1_BLEND_MODE_LINEAR_DODGE: return min(1.0f, b + s);
++        case D2D1_BLEND_MODE_OVERLAY:      return d2d_blend_hard_light(s, b);
++        case D2D1_BLEND_MODE_HARD_LIGHT:   return d2d_blend_hard_light(b, s);
++        case D2D1_BLEND_MODE_SOFT_LIGHT:
++            if (s <= 0.5f)
++                return b - (1.0f - 2.0f * s) * b * (1.0f - b);
++            d = b <= 0.25f ? ((16.0f * b - 12.0f) * b + 4.0f) * b : sqrtf(b);
++            return b + (2.0f * s - 1.0f) * (d - b);
++        case D2D1_BLEND_MODE_VIVID_LIGHT:
++            return s <= 0.5f ? d2d_blend_burn(b, 2.0f * s) : d2d_blend_dodge(b, 2.0f * s - 1.0f);
++        case D2D1_BLEND_MODE_LINEAR_LIGHT: return min(1.0f, max(0.0f, b + 2.0f * s - 1.0f));
++        case D2D1_BLEND_MODE_PIN_LIGHT:
++            return s <= 0.5f ? min(b, 2.0f * s) : max(b, 2.0f * s - 1.0f);
++        case D2D1_BLEND_MODE_HARD_MIX:     return b + s >= 1.0f ? 1.0f : 0.0f;
++        case D2D1_BLEND_MODE_DIFFERENCE:   return fabsf(b - s);
++        case D2D1_BLEND_MODE_EXCLUSION:    return b + s - 2.0f * b * s;
++        case D2D1_BLEND_MODE_SUBTRACT:     return max(0.0f, b - s);
++        case D2D1_BLEND_MODE_DIVISION:     return s <= 0.0f ? (b > 0.0f ? 1.0f : 0.0f) : min(1.0f, b / s);
++        default:                           return s; /* DISSOLVE: plain source-over. */
++    }
++}
++
++/* W3C compositing: co = cs (1 - ab) + cb (1 - as) + as ab B(cb, cs) on
++ * premultiplied values, ao = as + ab - as ab. Input 0 is the destination
++ * (backdrop), input 1 the source, as in D2D. */
++static void d2d_cpu_blend(BYTE *dst_px, const BYTE *src_px, size_t count, D2D1_BLEND_MODE mode)
++{
++    float cb[3], cs[3], bl[3], ab, as, ao, t;
++    unsigned int i;
++    size_t n;
++
++    for (n = 0; n < count; ++n, dst_px += 4, src_px += 4)
++    {
++        ab = dst_px[3] / 255.0f;
++        as = src_px[3] / 255.0f;
++        if (as <= 0.0f)
++            continue;
++        for (i = 0; i < 3; ++i)
++        {
++            cb[i] = ab > 0.0f ? (dst_px[2 - i] / 255.0f) / ab : 0.0f;
++            cs[i] = (src_px[2 - i] / 255.0f) / as;
++        }
++
++        switch (mode)
++        {
++            case D2D1_BLEND_MODE_HUE:
++                memcpy(bl, cs, sizeof(bl));
++                d2d_blend_set_sat(bl, d2d_blend_sat(cb));
++                d2d_blend_set_lum(bl, d2d_blend_lum(cb));
++                break;
++            case D2D1_BLEND_MODE_SATURATION:
++                memcpy(bl, cb, sizeof(bl));
++                d2d_blend_set_sat(bl, d2d_blend_sat(cs));
++                d2d_blend_set_lum(bl, d2d_blend_lum(cb));
++                break;
++            case D2D1_BLEND_MODE_COLOR:
++                memcpy(bl, cs, sizeof(bl));
++                d2d_blend_set_lum(bl, d2d_blend_lum(cb));
++                break;
++            case D2D1_BLEND_MODE_LUMINOSITY:
++                memcpy(bl, cb, sizeof(bl));
++                d2d_blend_set_lum(bl, d2d_blend_lum(cs));
++                break;
++            case D2D1_BLEND_MODE_DARKER_COLOR:
++                memcpy(bl, d2d_blend_lum(cs) < d2d_blend_lum(cb) ? cs : cb, sizeof(bl));
++                break;
++            case D2D1_BLEND_MODE_LIGHTER_COLOR:
++                memcpy(bl, d2d_blend_lum(cs) > d2d_blend_lum(cb) ? cs : cb, sizeof(bl));
++                break;
++            default:
++                for (i = 0; i < 3; ++i)
++                    bl[i] = d2d_blend_separable(mode, cb[i], cs[i]);
++                break;
++        }
++
++        ao = as + ab - as * ab;
++        for (i = 0; i < 3; ++i)
++        {
++            bl[i] = min(1.0f, max(0.0f, bl[i]));
++            t = cs[i] * as * (1.0f - ab) + cb[i] * ab * (1.0f - as) + as * ab * bl[i];
++            dst_px[2 - i] = d2d_effect_clamp_byte(min(t, ao) * 255.0f);
++        }
++        dst_px[3] = d2d_effect_clamp_byte(ao * 255.0f);
++    }
++}
++
++/* Porter-Duff on premultiplied BGRA; "dst" holds the result so far, "src" the
++ * next input. Pixels outside the source's extent are passed as transparent,
++ * except for BOUNDED_SOURCE_COPY, whose caller leaves them untouched. */
++static void d2d_cpu_composite(BYTE *dst_px, const BYTE *src_px, size_t count, D2D1_COMPOSITE_MODE mode)
++{
++    static const BYTE clear[4];
++    float s[4], d[4], o[4], as, ad;
++    unsigned int i;
++    size_t n;
++
++    for (n = 0; n < count; ++n, dst_px += 4)
++    {
++        const BYTE *sp = src_px ? src_px + 4 * n : clear;
++
++        for (i = 0; i < 4; ++i)
++        {
++            s[i] = sp[i] / 255.0f;
++            d[i] = dst_px[i] / 255.0f;
++        }
++        as = s[3];
++        ad = d[3];
++
++        for (i = 0; i < 4; ++i)
++        {
++            switch (mode)
++            {
++                case D2D1_COMPOSITE_MODE_DESTINATION_OVER: o[i] = d[i] + s[i] * (1.0f - ad); break;
++                case D2D1_COMPOSITE_MODE_SOURCE_IN:        o[i] = s[i] * ad; break;
++                case D2D1_COMPOSITE_MODE_DESTINATION_IN:   o[i] = d[i] * as; break;
++                case D2D1_COMPOSITE_MODE_SOURCE_OUT:       o[i] = s[i] * (1.0f - ad); break;
++                case D2D1_COMPOSITE_MODE_DESTINATION_OUT:  o[i] = d[i] * (1.0f - as); break;
++                case D2D1_COMPOSITE_MODE_SOURCE_ATOP:      o[i] = s[i] * ad + d[i] * (1.0f - as); break;
++                case D2D1_COMPOSITE_MODE_DESTINATION_ATOP: o[i] = d[i] * as + s[i] * (1.0f - ad); break;
++                case D2D1_COMPOSITE_MODE_XOR:              o[i] = s[i] * (1.0f - ad) + d[i] * (1.0f - as); break;
++                case D2D1_COMPOSITE_MODE_PLUS:             o[i] = s[i] + d[i]; break;
++                case D2D1_COMPOSITE_MODE_SOURCE_COPY:
++                case D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY: o[i] = s[i]; break;
++                case D2D1_COMPOSITE_MODE_MASK_INVERT:
++                    o[i] = i == 3 ? ad : (ad - d[i]) * as + d[i] * (1.0f - as);
++                    break;
++                default: /* SOURCE_OVER */                 o[i] = s[i] + d[i] * (1.0f - as); break;
++            }
++        }
++
++        o[3] = min(1.0f, max(0.0f, o[3]));
++        for (i = 0; i < 3; ++i)
++            o[i] = min(o[3], max(0.0f, o[i]));
++        for (i = 0; i < 4; ++i)
++            dst_px[i] = d2d_effect_clamp_byte(o[i] * 255.0f);
++    }
++}
++
++static HRESULT d2d_cpu_effect_image_to_bitmap(struct d2d_device_context *context, ID2D1Image *image,
++        unsigned int depth, ID2D1Bitmap **out)
++{
++    D2D1_BITMAP_PROPERTIES1 desc;
++    struct d2d_bitmap *result;
++    ID2D1Effect *effect;
++    D2D1_SIZE_U size;
++    float dpi_x, dpi_y;
++    BYTE *pixels;
++    CLSID clsid;
++    HRESULT hr;
++
++    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)out)))
++        return S_OK;
++
++    if (depth > D2D_CPU_EFFECT_MAX_DEPTH)
++        return E_FAIL;
++
++    if (FAILED(ID2D1Image_QueryInterface(image, &IID_ID2D1Effect, (void **)&effect)))
++    {
++        static int once;
++        if (!once++)
++            FIXME("Unsupported effect input image %p (not a bitmap or effect).\n", image);
++        return E_NOTIMPL;
++    }
++
++    if (FAILED(hr = ID2D1Effect_GetValue(effect, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID,
++            (BYTE *)&clsid, sizeof(clsid))))
++    {
++        ID2D1Effect_Release(effect);
++        return hr;
++    }
++
++    if (IsEqualGUID(&clsid, &CLSID_D2D1ColorMatrix))
++    {
++        D2D1_COLORMATRIX_ALPHA_MODE alpha_mode = D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED;
++        D2D1_MATRIX_5X4_F matrix;
++
++        if (FAILED(hr = ID2D1Effect_GetValue(effect, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
++                D2D1_PROPERTY_TYPE_MATRIX_5X4, (BYTE *)&matrix, sizeof(matrix))))
++        {
++            ID2D1Effect_Release(effect);
++            return hr;
++        }
++        ID2D1Effect_GetValue(effect, D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_PROPERTY_TYPE_ENUM,
++                (BYTE *)&alpha_mode, sizeof(alpha_mode));
++
++        if (FAILED(hr = d2d_cpu_effect_read_input(context, effect, 0, depth, &pixels, &size, &dpi_x, &dpi_y)))
++        {
++            ID2D1Effect_Release(effect);
++            return hr;
++        }
++        d2d_cpu_color_matrix(pixels, (size_t)size.width * size.height, &matrix, alpha_mode);
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1Opacity))
++    {
++        float opacity = 1.0f;
++        size_t i, count;
++
++        ID2D1Effect_GetValue(effect, D2D1_OPACITY_PROP_OPACITY, D2D1_PROPERTY_TYPE_FLOAT,
++                (BYTE *)&opacity, sizeof(opacity));
++        opacity = opacity < 0.0f ? 0.0f : opacity > 1.0f ? 1.0f : opacity;
++
++        if (FAILED(hr = d2d_cpu_effect_read_input(context, effect, 0, depth, &pixels, &size, &dpi_x, &dpi_y)))
++        {
++            ID2D1Effect_Release(effect);
++            return hr;
++        }
++        count = (size_t)size.width * size.height * 4;
++        for (i = 0; i < count; ++i)
++            pixels[i] = d2d_effect_clamp_byte(pixels[i] * opacity);
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1Blend))
++    {
++        D2D1_BLEND_MODE mode = D2D1_BLEND_MODE_MULTIPLY;
++        BYTE *src_pixels = NULL, *dst_pixels = NULL, *row;
++        D2D1_SIZE_U src_size, dst_size;
++        float sdx, sdy;
++        UINT32 y;
++
++        ID2D1Effect_GetValue(effect, D2D1_BLEND_PROP_MODE, D2D1_PROPERTY_TYPE_ENUM,
++                (BYTE *)&mode, sizeof(mode));
++
++        /* A missing input is transparent, which leaves the other unchanged. */
++        hr = d2d_cpu_effect_read_input(context, effect, 0, depth, &dst_pixels, &dst_size, &dpi_x, &dpi_y);
++        if (FAILED(d2d_cpu_effect_read_input(context, effect, 1, depth, &src_pixels, &src_size, &sdx, &sdy)))
++            src_pixels = NULL;
++        if (FAILED(hr) && !src_pixels)
++        {
++            ID2D1Effect_Release(effect);
++            return hr;
++        }
++        if (FAILED(hr))
++        {
++            dst_size = src_size;
++            dpi_x = sdx;
++            dpi_y = sdy;
++        }
++
++        size.width = src_pixels ? max(dst_size.width, src_size.width) : dst_size.width;
++        size.height = src_pixels ? max(dst_size.height, src_size.height) : dst_size.height;
++        if (!(pixels = calloc((size_t)size.width * size.height, 4)))
++        {
++            free(src_pixels);
++            free(dst_pixels);
++            ID2D1Effect_Release(effect);
++            return E_OUTOFMEMORY;
++        }
++        if (dst_pixels)
++        {
++            for (y = 0; y < dst_size.height; ++y)
++                memcpy(pixels + (size_t)y * size.width * 4, dst_pixels + (size_t)y * dst_size.width * 4,
++                        dst_size.width * 4);
++        }
++        if (src_pixels)
++        {
++            for (y = 0; y < src_size.height; ++y)
++            {
++                row = pixels + (size_t)y * size.width * 4;
++                d2d_cpu_blend(row, src_pixels + (size_t)y * src_size.width * 4, src_size.width, mode);
++            }
++        }
++        free(src_pixels);
++        free(dst_pixels);
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1Composite))
++    {
++        D2D1_COMPOSITE_MODE mode = D2D1_COMPOSITE_MODE_SOURCE_OVER;
++        UINT32 count = ID2D1Effect_GetInputCount(effect), i, y;
++        BYTE **inputs;
++        D2D1_SIZE_U *sizes;
++        BOOL any = FALSE;
++        float ix, iy;
++
++        ID2D1Effect_GetValue(effect, D2D1_COMPOSITE_PROP_MODE, D2D1_PROPERTY_TYPE_ENUM,
++                (BYTE *)&mode, sizeof(mode));
++
++        if (!count || !(inputs = calloc(count, sizeof(*inputs))) || !(sizes = calloc(count, sizeof(*sizes))))
++        {
++            if (count)
++                free(inputs);
++            ID2D1Effect_Release(effect);
++            return count ? E_OUTOFMEMORY : E_INVALIDARG;
++        }
++
++        /* Missing inputs are transparent. The output covers all inputs. */
++        size.width = size.height = 0;
++        dpi_x = dpi_y = 96.0f;
++        for (i = 0; i < count; ++i)
++        {
++            if (FAILED(d2d_cpu_effect_read_input(context, effect, i, depth, &inputs[i], &sizes[i], &ix, &iy)))
++            {
++                inputs[i] = NULL;
++                continue;
++            }
++            if (!any)
++            {
++                dpi_x = ix;
++                dpi_y = iy;
++                any = TRUE;
++            }
++            size.width = max(size.width, sizes[i].width);
++            size.height = max(size.height, sizes[i].height);
++        }
++
++        hr = S_OK;
++        if (!any)
++            hr = E_INVALIDARG;
++        else if (!(pixels = calloc((size_t)size.width * size.height, 4)))
++            hr = E_OUTOFMEMORY;
++
++        for (i = 0; SUCCEEDED(hr) && i < count; ++i)
++        {
++            for (y = 0; y < size.height; ++y)
++            {
++                BYTE *row = pixels + (size_t)y * size.width * 4;
++                UINT32 w = 0;
++
++                if (inputs[i] && y < sizes[i].height)
++                    w = sizes[i].width;
++                if (!i)
++                {
++                    if (w)
++                        memcpy(row, inputs[i] + (size_t)y * w * 4, w * 4);
++                    continue;
++                }
++                if (w)
++                    d2d_cpu_composite(row, inputs[i] + (size_t)y * w * 4, w, mode);
++                if (mode != D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY && w < size.width)
++                    d2d_cpu_composite(row + (size_t)w * 4, NULL, size.width - w, mode);
++            }
++        }
++
++        for (i = 0; i < count; ++i)
++            free(inputs[i]);
++        free(inputs);
++        free(sizes);
++        if (FAILED(hr))
++        {
++            ID2D1Effect_Release(effect);
++            return hr;
++        }
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1GaussianBlur))
++    {
++        unsigned int radius;
++        float sigma = 3.0f, *kernel;
++        BYTE *tmp;
++
++        ID2D1Effect_GetValue(effect, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
++                D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
++        if (!(sigma > 0.0f))
++            sigma = 0.0f;
++        else if (sigma > D2D_GAUSSIAN_BLUR_MAX_SIGMA)
++            sigma = D2D_GAUSSIAN_BLUR_MAX_SIGMA;
++
++        if (FAILED(hr = d2d_cpu_effect_read_input(context, effect, 0, depth, &pixels, &size, &dpi_x, &dpi_y)))
++        {
++            ID2D1Effect_Release(effect);
++            return hr;
++        }
++        if ((radius = d2d_gaussian_blur_kernel_radius(sigma)))
++        {
++            if (!(tmp = malloc((size_t)size.width * size.height * 4))
++                    || !(kernel = d2d_gaussian_blur_build_kernel(sigma, radius)))
++            {
++                free(tmp);
++                free(pixels);
++                ID2D1Effect_Release(effect);
++                return E_OUTOFMEMORY;
++            }
++            d2d_gaussian_blur_apply_pass(pixels, tmp, size.width, size.height, 4, kernel, radius, TRUE);
++            d2d_gaussian_blur_apply_pass(tmp, pixels, size.width, size.height, 4, kernel, radius, FALSE);
++            free(kernel);
++            free(tmp);
++        }
++    }
++    else
++    {
++        FIXME("Unsupported effect %s in an effect chain.\n", debugstr_guid(&clsid));
++        ID2D1Effect_Release(effect);
++        return E_NOTIMPL;
++    }
++    ID2D1Effect_Release(effect);
++
++    desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++    desc.dpiX = dpi_x;
++    desc.dpiY = dpi_y;
++    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
++    desc.colorContext = NULL;
++
++    hr = d2d_bitmap_create(context, size, pixels, size.width * 4, &desc, &result);
++    free(pixels);
++    if (FAILED(hr))
++        return hr;
++
++    *out = (ID2D1Bitmap *)&result->ID2D1Bitmap1_iface;
++    return S_OK;
++}
++
++HRESULT d2d_device_context_image_to_bitmap(struct d2d_device_context *context, ID2D1Image *image,
++        ID2D1Bitmap **bitmap)
++{
++    return d2d_cpu_effect_image_to_bitmap(context, image, 0, bitmap);
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+         D2D1_COMPOSITE_MODE composite_mode)
+@@ -7230,7 +7865,7 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
+                     ID2D1Effect_GetInput(effect, 0, &input);
+                     if (input)
+                     {
+-                        if (SUCCEEDED(ID2D1Image_QueryInterface(input, &IID_ID2D1Bitmap, (void **)&bitmap)))
++                        if (SUCCEEDED(d2d_cpu_effect_image_to_bitmap(context, input, 1, &bitmap)))
+                         {
+                             d2d_device_context_draw_effect_bitmap(context, bitmap, opacity,
+                                     interpolation_mode, image_rect, target_offset, composite_mode);
+@@ -7251,19 +7886,47 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
+                 }
+                 else if (IsEqualGUID(&clsid, &CLSID_D2D1GaussianBlur))
+                 {
++                    ID2D1Image *input = NULL;
+                     HRESULT hr;
+ 
+-                    if (FAILED(hr = d2d_device_context_draw_gaussian_blur(context, effect,
+-                            target_offset, image_rect, interpolation_mode, composite_mode)))
++                    ID2D1Effect_GetInput(effect, 0, &input);
++                    if (input && SUCCEEDED(ID2D1Image_QueryInterface(input, &IID_ID2D1Bitmap, (void **)&bitmap)))
+                     {
+-                        FIXME("Failed to draw GaussianBlur effect, hr %#lx.\n", hr);
++                        ID2D1Bitmap_Release(bitmap);
++                        hr = d2d_device_context_draw_gaussian_blur(context, effect,
++                                target_offset, image_rect, interpolation_mode, composite_mode);
++                    }
++                    else if (SUCCEEDED(hr = d2d_cpu_effect_image_to_bitmap(context, image, 0, &bitmap)))
++                    {
++                        d2d_device_context_draw_effect_bitmap(context, bitmap, 1.0f,
++                                interpolation_mode, image_rect, target_offset, composite_mode);
++                        ID2D1Bitmap_Release(bitmap);
+                     }
++                    if (input)
++                        ID2D1Image_Release(input);
++                    if (FAILED(hr))
++                        FIXME("Failed to draw GaussianBlur effect, hr %#lx.\n", hr);
+                 }
+                 else if (IsEqualGUID(&clsid, &CLSID_D2D1ColorManagement))
+                 {
+                     d2d_device_context_draw_color_management(context, effect,
+                             target_offset, image_rect, interpolation_mode, composite_mode);
+                 }
++                else if (IsEqualGUID(&clsid, &CLSID_D2D1ColorMatrix))
++                {
++                    HRESULT hr;
++
++                    if (SUCCEEDED(hr = d2d_cpu_effect_image_to_bitmap(context, image, 0, &bitmap)))
++                    {
++                        d2d_device_context_draw_effect_bitmap(context, bitmap, 1.0f,
++                                interpolation_mode, image_rect, target_offset, composite_mode);
++                        ID2D1Bitmap_Release(bitmap);
++                    }
++                    else
++                    {
++                        FIXME("Failed to draw ColorMatrix effect, hr %#lx.\n", hr);
++                    }
++                }
+                 else
+                 {
+                     struct d2d_effect *effect_impl = unsafe_impl_from_ID2D1Effect(effect);
+@@ -7272,6 +7935,12 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
+                     if (effect_impl && effect_impl->impl)
+                         hr = d2d_device_context_draw_custom_effect(context, effect_impl,
+                                 target_offset, image_rect, interpolation_mode, composite_mode);
++                    if (FAILED(hr) && SUCCEEDED(hr = d2d_cpu_effect_image_to_bitmap(context, image, 0, &bitmap)))
++                    {
++                        d2d_device_context_draw_effect_bitmap(context, bitmap, 1.0f,
++                                interpolation_mode, image_rect, target_offset, composite_mode);
++                        ID2D1Bitmap_Release(bitmap);
++                    }
+                     if (FAILED(hr))
+                         FIXME("Unhandled effect %s, hr %#lx.\n", debugstr_guid(&clsid), hr);
+                 }

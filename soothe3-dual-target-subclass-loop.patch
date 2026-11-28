@@ -1,0 +1,43 @@
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 42e04dd..9e0f739 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -8101,9 +8101,16 @@ static HRESULT STDMETHODCALLTYPE dcomp_device_CreateTargetForHwnd(IDCompositionD
+      * round - ours calls dxgi's, dxgi's reads the procedure it saved (ours) and
+      * calls back into us.  Our procedure is already in the chain in that case
+      * and the new target is picked up through dcomp_target_prop, so there is
+-     * nothing left to install (issue 101). */
++     * nothing left to install (issue 101).
++     *
++     * A third party may also have subclassed on top of us (soothe3 installs an
++     * ANSI subclass between its two composition targets, so GetWindowLongPtrW
++     * returns a winproc handle that matches neither check).  A live previous
++     * target holding a subclass means ours is still somewhere in the chain;
++     * subclassing again would close the same ring through the foreign proc. */
+     installed = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+     if (installed == dcomp_target_wndproc
++            || (previous && previous != object && !previous->foreign && previous->orig_wndproc)
+             || (installed && installed == (WNDPROC)GetPropW(hwnd, dcomp_subclass_proc_prop)
+                 && (previous || GetPropW(hwnd, dcomp_real_wndproc_prop))))
+     {
+diff --git a/dlls/dxgi/factory.c b/dlls/dxgi/factory.c
+index 69843d1..5c04e2d 100644
+--- a/dlls/dxgi/factory.c
++++ b/dlls/dxgi/factory.c
+@@ -1073,7 +1073,16 @@ static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wpar
+                          * once, ours is still in the chain and chaining again would
+                          * close a ring - ours would call dcomp's, which calls the
+                          * procedure it saved (ours) right back (issue 101). */
++                        /* Our saved original lives in one per-window property, so
++                         * it can only ever describe one subclass of ours.  If it is
++                         * set, one of our procedures is still in the chain - maybe
++                         * under a third-party subclass (soothe3 adds an ANSI one
++                         * between its two swapchains), which hides it from the
++                         * checks below.  Chaining again would overwrite the
++                         * property and the earlier procedure would forward into
++                         * the third party, which forwards back into it. */
+                         if (installed == dcomp_popup_wndproc || installed == dcomp_target_wndproc
++                                || GetPropW(target_hwnd, L"__wine_dcomp_orig_wndproc")
+                                 || (installed
+                                     && installed == (WNDPROC)GetPropW(target_hwnd, L"__wine_dcomp_subclass_proc")
+                                     && GetPropW(target_hwnd, L"__wine_dcomp_orig_wndproc")))

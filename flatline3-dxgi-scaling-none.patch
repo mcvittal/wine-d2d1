@@ -1,0 +1,118 @@
+diff -ruN a/dlls/dxgi/device.c b/dlls/dxgi/device.c
+--- a/dlls/dxgi/device.c	2026-11-08 14:39:57.867212770 -0500
++++ b/dlls/dxgi/device.c	2026-11-27 18:49:01.307390497 -0500
+@@ -470,6 +470,9 @@
+     }
+ 
+     object->alpha_mode = desc->AlphaMode;
++    object->scaling = desc->Scaling;
++    object->max_frame_latency = 1;
++    object->dxgi_flags = desc->Flags;
+ 
+     TRACE("Created swapchain %p.\n", object);
+ 
+diff -ruN a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
+--- a/dlls/dxgi/dxgi_private.h	2026-11-08 14:39:57.867212770 -0500
++++ b/dlls/dxgi/dxgi_private.h	2026-11-27 18:49:01.307107057 -0500
+@@ -196,6 +196,11 @@
+     LONG in_set_fullscreen_state;
+     HANDLE frame_latency_event;
+     DXGI_ALPHA_MODE alpha_mode;
++    /* DXGI_SCALING_NONE shows the back buffer 1:1 from the top-left corner of
++     * the window, cropped; wined3d alone would stretch it over the client area. */
++    DXGI_SCALING scaling;
++    UINT max_frame_latency;
++    UINT dxgi_flags; /* wined3d drops FRAME_LATENCY_WAITABLE_OBJECT */
+     /* Thread of the most recent Present().  The DComp reblit timer runs on the
+      * target window's thread and only presents when that is the same thread. */
+     DWORD present_thread_id;
+diff -ruN a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+--- a/dlls/dxgi/swapchain.c	2026-11-08 14:39:57.867212770 -0500
++++ b/dlls/dxgi/swapchain.c	2026-11-27 18:49:01.307705275 -0500
+@@ -385,7 +385,31 @@
+ 
+     swapchain->present_thread_id = GetCurrentThreadId();
+ 
+-    if (SUCCEEDED(hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, NULL, NULL, NULL, sync_interval, 0)))
++    {
++        const RECT *src = NULL, *dst = NULL;
++        RECT scaled_rect, client;
++
++        /* Flatline 3 sizes its back buffer in 128 pixel steps (1152x768 for a
++         * 1108x701 window) and relies on DXGI_SCALING_NONE to crop the slack;
++         * stretching it shrank the UI away from where the mouse hits land. */
++        if (swapchain->scaling == DXGI_SCALING_NONE)
++        {
++            struct wined3d_swapchain_desc wined3d_desc;
++
++            wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
++            if (wined3d_desc.windowed && GetClientRect(d3d11_swapchain_get_hwnd(swapchain), &client)
++                    && client.right > 0 && client.bottom > 0)
++            {
++                SetRect(&scaled_rect, 0, 0, min(wined3d_desc.backbuffer_width, (UINT)client.right),
++                        min(wined3d_desc.backbuffer_height, (UINT)client.bottom));
++                src = dst = &scaled_rect;
++            }
++        }
++
++        hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, src, dst, NULL, sync_interval, 0);
++    }
++
++    if (SUCCEEDED(hr))
+     {
+         /* Back-buffer copy for FLIP_SEQUENTIAL/FLIP_DISCARD is now handled
+          * inside the wined3d CS present handler (wined3d_cs_exec_present)
+@@ -707,7 +731,7 @@
+             wined3d_desc.multisample_type, wined3d_desc.multisample_quality);
+     desc->BufferUsage = dxgi_usage_from_wined3d_bind_flags(wined3d_desc.backbuffer_bind_flags);
+     desc->BufferCount = wined3d_desc.backbuffer_count;
+-    desc->Scaling = DXGI_SCALING_STRETCH;
++    desc->Scaling = swapchain->scaling == DXGI_SCALING_NONE ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
+     desc->SwapEffect = dxgi_swap_effect_from_wined3d(wined3d_desc.swap_effect);
+     desc->AlphaMode = swapchain->alpha_mode;
+     desc->Flags = dxgi_swapchain_flags_from_wined3d(wined3d_desc.flags);
+@@ -862,18 +886,40 @@
+     return E_NOTIMPL;
+ }
+ 
++/* Only valid on swapchains created with
++ * DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, as on Windows. The value
++ * is recorded but not enforced beyond the waitable object. Returning E_NOTIMPL
++ * made Flatline 3 abandon its flip-model swapchain for a stretching
++ * bit-block-transfer one, which shrank its UI away from the mouse hits. */
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_SetMaximumFrameLatency(IDXGISwapChain4 *iface, UINT max_latency)
+ {
+-    FIXME("iface %p, max_latency %u stub!\n", iface, max_latency);
++    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, max_latency %u.\n", iface, max_latency);
++
++    if (!(swapchain->dxgi_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
++    {
++        WARN("Swapchain was not created with FRAME_LATENCY_WAITABLE_OBJECT.\n");
++        return DXGI_ERROR_INVALID_CALL;
++    }
++    if (!max_latency || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS)
++        return DXGI_ERROR_INVALID_CALL;
++
++    swapchain->max_frame_latency = max_latency;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetMaximumFrameLatency(IDXGISwapChain4 *iface, UINT *max_latency)
+ {
+-    FIXME("iface %p, max_latency %p stub!\n", iface, max_latency);
++    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, max_latency %p.\n", iface, max_latency);
++
++    if (!max_latency)
++        return DXGI_ERROR_INVALID_CALL;
++
++    *max_latency = swapchain->max_frame_latency;
++    return S_OK;
+ }
+ 
+ static HANDLE STDMETHODCALLTYPE d3d11_swapchain_GetFrameLatencyWaitableObject(IDXGISwapChain4 *iface)
