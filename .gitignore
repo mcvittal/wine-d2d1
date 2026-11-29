@@ -7,3 +7,6 @@
 /src/
 *.pkg.tar.*
 build-src/
+
+# machine-specific binaries gathered by setup.sh collect
+setup/assets/
