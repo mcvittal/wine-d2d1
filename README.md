@@ -1,5 +1,12 @@
 # Fixing black-window JUCE 8 / VSTGUI plugin GUIs under Wine on CachyOS / Arch
 
+NOTE: This is an improved-upon version from https://github.com/mklnln/wine-d2d1-dcomp, 
+and includes a build script for Debian/Ubuntu users. It also includes some additional
+changes needed to implement rendering calls that Flatline 3 uses. It also includes a setup
+folder (untested) that allows a user to set up this WINE prefix, and a WINE prefix to make
+UADx plugins function on Linux.
+
+
 JUCE 8 switched its Windows renderer to **Direct2D**, and stock Wine / DXVK / vkd3d
 don't implement Direct2D feature level 1.3. The result: a JUCE 8 plugin's GUI renders
 as a **black (or blank) window** even though audio, MIDI, and automation work fine.
